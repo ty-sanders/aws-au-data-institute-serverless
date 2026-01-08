@@ -1,18 +1,19 @@
-# Regional Summary - Simple Student Example
+# Regional and Product Summary - Student Example
 #
-# This is a simple example showing how to use the analyze() function.
-# It calculates basic statistics for each geographic region.
+# This example shows how to use the analyze() function to group by
+# multiple columns (region and product_id).
 #
 # Author: Workshop Example
 
 library(dplyr)
 
 analyze <- function(df, params) {
-  # Calculate summary statistics by region.
+  # Calculate summary statistics by region and product.
   #
   # Parameters:
   #   category (optional): Filter to specific category
   #   min_amount (optional): Minimum transaction amount
+  #   top_n (optional): Limit to top N results by revenue
   
   # Filter by category if specified
   if (!is.null(params$category)) {
@@ -25,18 +26,22 @@ analyze <- function(df, params) {
     df <- df %>% filter(amount >= min_amount)
   }
   
-  # Calculate regional statistics
+  # Calculate regional and product statistics
   result <- df %>%
-    group_by(region, product) %>%
+    group_by(region, product_id) %>%
     summarise(
       total_revenue = sum(amount, na.rm = TRUE),
       avg_transaction = mean(amount, na.rm = TRUE),
       num_transactions = n(),
       unique_customers = n_distinct(customer_id),
-      unique_products = n_distinct(product_id),
       .groups = "drop"
     ) %>%
     arrange(desc(total_revenue))
+  
+  # Limit to top N if specified
+  if (!is.null(params$top_n)) {
+    result <- head(result, as.integer(params$top_n))
+  }
   
   return(result)
 }
@@ -44,7 +49,7 @@ analyze <- function(df, params) {
 
 # Local testing
 test_analysis <- function() {
-  cat("Testing Regional Product Summary...\n\n")
+  cat("Testing Regional and Product Summary...\n\n")
   
   # Generate sample data
   set.seed(42)
@@ -62,19 +67,19 @@ test_analysis <- function() {
     stringsAsFactors = FALSE
   )
   
-  # Test 1: All regions
-  cat("All regions:\n")
-  print(analyze(df, list()))
+  # Test 1: All regions and products (top 10)
+  cat("Top 10 region/product combinations:\n")
+  print(analyze(df, list(top_n = 10)))
   cat("\n")
   
   # Test 2: Electronics only
-  cat("Electronics only:\n")
-  print(analyze(df, list(category = "Electronics")))
+  cat("Electronics only (top 5):\n")
+  print(analyze(df, list(category = "Electronics", top_n = 5)))
   cat("\n")
   
   # Test 3: High-value transactions
-  cat("Transactions >= $200:\n")
-  print(analyze(df, list(min_amount = 200)))
+  cat("Transactions >= $200 (top 5):\n")
+  print(analyze(df, list(min_amount = 200, top_n = 5)))
 }
 
 # Uncomment to run test:
