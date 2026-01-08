@@ -1,0 +1,584 @@
+name: Deploy Data Lake Analytics Workshop
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'terraform/**'
+      - 'analytics/**'
+      - 'scripts/**'
+      - '.github/workflows/deploy-infrastructure.yml'
+  
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'terraform/**'
+      - 'analytics/**'
+      - 'scripts/**'
+      - '.github/workflows/deploy-infrastructure.yml'
+  
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        default: 'dev'
+        type: choice
+        options:
+          - dev
+          - staging
+          - prod
+      destroy:
+        description: 'Destroy infrastructure instead of deploying'
+        required: false
+        default: false
+        type: boolean
+
+env:
+  AWS_REGION: us-east-1
+  TERRAFORM_VERSION: 1.6.0
+  PYTHON_VERSION: 3.11
+  R_VERSION: 4.3.2
+
+jobs:
+  validate:
+    name: Validate Configuration
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+      
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      
+      - name: Install Python dependencies
+        run: |
+          pip install -r scripts/requirements.txt
+          pip install -r terraform/modules/lambda-factory/dockerfiles/requirements.python.txt
+      
+      - name: Validate Terraform configuration
+        run: |
+          cd terraform
+          terraform init -backend=false
+          terraform validate
+          terraform fmt -check
+      
+      - name: Lint Python code
+        run: |
+          pip install flake8 black
+          flake8 analytics/python/ scripts/ --max-line-length=100 --ignore=E501
+          black --check analytics/python/ scripts/ || true
+      
+      - name: Validate Python syntax (Student Scripts)
+        run: |
+          echo "Checking Python syntax for all analytics scripts..."
+          ERRORS=0
+          for file in analytics/python/*.py; do
+            if [[ ! $(basename "$file") == _* ]]; then
+              echo "Checking: $file"
+              python -m py_compile "$file" 2>&1 || {
+                echo "❌ SYNTAX ERROR in $file"
+                ERRORS=$((ERRORS + 1))
+              }
+            fi
+          done
+          if [ $ERRORS -gt 0 ]; then
+            echo ""
+            echo "=========================================="
+            echo "❌ Found $ERRORS file(s) with syntax errors"
+            echo "Please fix the errors above before pushing"
+            echo "=========================================="
+            exit 1
+          fi
+          echo "✅ All Python files have valid syntax"
+      
+      - name: Validate R code
+        uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ env.R_VERSION }}
+      
+      - name: Install R dependencies
+        run: |
+          Rscript -e "install.packages(c('lintr', 'styler'), repos='https://cran.rstudio.com/')"
+      
+      - name: Lint R code
+        run: |
+          Rscript -e "lintr::lint_dir('analytics/r/')" || true
+      
+      - name: Validate R syntax (Student Scripts)
+        run: |
+          echo "Checking R syntax for all analytics scripts..."
+          ERRORS=0
+          for file in analytics/r/*.R; do
+            if [[ ! $(basename "$file") == _* ]]; then
+              echo "Checking: $file"
+              Rscript -e "tryCatch(parse(file='$file'), error=function(e) { cat('ERROR:', e\$message, '\n'); quit(status=1) })" 2>&1 || {
+                echo "❌ SYNTAX ERROR in $file"
+                ERRORS=$((ERRORS + 1))
+              }
+            fi
+          done
+          if [ $ERRORS -gt 0 ]; then
+            echo ""
+            echo "=========================================="
+            echo "❌ Found $ERRORS file(s) with syntax errors"
+            echo "Please fix the errors above before pushing"
+            echo "=========================================="
+            exit 1
+          fi
+          echo "✅ All R files have valid syntax"
+
+  security:
+    name: Security Scanning
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Full history for better secret detection
+      
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+      
+      - name: Upload Trivy scan results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: 'trivy-results.sarif'
+      
+      - name: Run GitLeaks secret scanner
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+      
+      - name: Scan for hardcoded secrets in Python
+        run: |
+          pip install bandit
+          bandit -r analytics/python/ scripts/ -f json -o bandit-report.json || true
+          
+          # Check if any high severity issues were found
+          if [ -f bandit-report.json ]; then
+            HIGH_ISSUES=$(jq '.results[] | select(.issue_severity == "HIGH")' bandit-report.json)
+            if [ ! -z "$HIGH_ISSUES" ]; then
+              echo "High severity security issues found:"
+              echo "$HIGH_ISSUES"
+              exit 1
+            fi
+          fi
+      
+      - name: Terraform security scan with Checkov
+        run: |
+          pip install checkov
+          checkov -d terraform/ --framework terraform --output cli --output sarif --output-file-path console,checkov-results.sarif
+      
+      - name: Upload Checkov scan results
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: 'checkov-results.sarif'
+      
+      - name: Check for sensitive files
+        run: |
+          # Check if any sensitive files are accidentally committed
+          SENSITIVE_FILES=$(find . -name "*.key" -o -name "*.pem" -o -name "*.p12" -o -name "*.pfx" -o -name "*.env" -o -name "*credentials*" -o -name "*secret*" | grep -v ".git" | grep -v "template" | head -10)
+          
+          if [ ! -z "$SENSITIVE_FILES" ]; then
+            echo "Sensitive files found in repository:"
+            echo "$SENSITIVE_FILES"
+            echo "Please remove these files and add them to .gitignore"
+            exit 1
+          fi
+          
+          echo "No sensitive files found in repository"
+      
+      - name: Validate .gitignore coverage
+        run: |
+          # Check if .gitignore properly excludes sensitive patterns
+          REQUIRED_PATTERNS=(
+            "*.secret"
+            "*.credentials"
+            "*.key"
+            "*.pem"
+            "terraform.tfvars"
+            ".env"
+            "secrets/"
+          )
+          
+          for pattern in "${REQUIRED_PATTERNS[@]}"; do
+            if ! grep -q "$pattern" .gitignore; then
+              echo "Missing .gitignore pattern: $pattern"
+              exit 1
+            fi
+          done
+          
+          echo "All required .gitignore patterns are present"
+      
+      - name: Upload security scan artifacts
+        uses: actions/upload-artifact@v3
+        if: always()
+        with:
+          name: security-scan-results
+          path: |
+            trivy-results.sarif
+            bandit-report.json
+            checkov-results.sarif
+
+  test:
+    name: Run Tests
+    runs-on: ubuntu-latest
+    needs: [validate, security]
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      
+      - name: Install Python dependencies
+        run: |
+          pip install -r scripts/requirements.txt
+          pip install pytest pytest-cov
+      
+      - name: Generate test data
+        run: |
+          python scripts/generate_sample_data.py --output-dir test-data --transactions-per-partition 100
+      
+      - name: Test Python analytics functions
+        run: |
+          cd analytics/python
+          python -m pytest -v --cov=. --cov-report=xml
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+      
+      - name: Setup R
+        uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ env.R_VERSION }}
+      
+      - name: Install R dependencies
+        run: |
+          Rscript -e "install.packages(c('testthat', 'dplyr', 'arrow', 'lubridate'), repos='https://cran.rstudio.com/')"
+      
+      - name: Test R analytics functions
+        run: |
+          cd analytics/r
+          Rscript -e "testthat::test_dir('.')"
+      
+      - name: Upload test results
+        uses: actions/upload-artifact@v3
+        if: always()
+        with:
+          name: test-results
+          path: |
+            test-data/
+            coverage.xml
+
+  plan:
+    name: Terraform Plan
+    runs-on: ubuntu-latest
+    needs: [validate, security, test]
+    if: github.event_name == 'pull_request'
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+      
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      
+      - name: Generate sample data
+        run: |
+          pip install -r scripts/requirements.txt
+          python scripts/generate_sample_data.py --output-dir data/sample-dataset --transactions-per-partition 1000
+      
+      - name: Terraform Init
+        run: |
+          cd terraform
+          terraform init
+      
+      - name: Terraform Plan
+        run: |
+          cd terraform
+          terraform plan -detailed-exitcode -out=tfplan
+        env:
+          TF_VAR_aws_profile: "default"
+          TF_VAR_environment: "dev"
+      
+      - name: Upload Terraform Plan
+        uses: actions/upload-artifact@v3
+        with:
+          name: terraform-plan
+          path: terraform/tfplan
+      
+      - name: Comment PR with Plan
+        uses: actions/github-script@v7
+        if: github.event_name == 'pull_request'
+        with:
+          script: |
+            const fs = require('fs');
+            const { execSync } = require('child_process');
+            
+            try {
+              const planOutput = execSync('cd terraform && terraform show -no-color tfplan', { encoding: 'utf8' });
+              const comment = `## Terraform Plan
+              
+              <details>
+              <summary>Show Plan</summary>
+              
+              \`\`\`
+              ${planOutput}
+              \`\`\`
+              
+              </details>`;
+              
+              github.rest.issues.createComment({
+                issue_number: context.issue.number,
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                body: comment
+              });
+            } catch (error) {
+              console.error('Error creating plan comment:', error);
+            }
+
+  deploy:
+    name: Deploy Infrastructure
+    runs-on: ubuntu-latest
+    needs: [validate, security, test]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment: production
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+      
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      
+      - name: Generate sample data
+        run: |
+          pip install -r scripts/requirements.txt
+          python scripts/generate_sample_data.py --output-dir data/sample-dataset --transactions-per-partition 5000
+      
+      - name: Terraform Init
+        run: |
+          cd terraform
+          terraform init
+      
+      - name: Terraform Plan
+        run: |
+          cd terraform
+          terraform plan -detailed-exitcode
+        env:
+          TF_VAR_aws_profile: "default"
+          TF_VAR_environment: "prod"
+      
+      - name: Terraform Apply
+        run: |
+          cd terraform
+          terraform apply -auto-approve
+        env:
+          TF_VAR_aws_profile: "default"
+          TF_VAR_environment: "prod"
+      
+      - name: Test deployed functions
+        run: |
+          # Get function names from Terraform output
+          cd terraform
+          FUNCTION_NAMES=$(terraform output -json lambda_function_names | jq -r '.[]')
+          
+          # Test each function
+          for FUNCTION_NAME in $FUNCTION_NAMES; do
+            echo "Testing function: $FUNCTION_NAME"
+            aws lambda invoke \
+              --function-name "$FUNCTION_NAME" \
+              --payload '{"test": true}' \
+              --region ${{ env.AWS_REGION }} \
+              response.json
+            
+            cat response.json
+            echo ""
+          done
+      
+      - name: Output Function URLs
+        run: |
+          cd terraform
+          
+          echo "## 🚀 Deployed Analytics Functions" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Your analytics functions are now live! Use these URLs to test them:" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          
+          # Get function URLs from Terraform output
+          if terraform output -json lambda_function_urls > /dev/null 2>&1; then
+            terraform output -json lambda_function_urls | jq -r 'to_entries[] | "| \(.key) | \(.value) |"' | while read line; do
+              echo "$line" >> $GITHUB_STEP_SUMMARY
+            done
+          else
+            echo "Function URLs not available in Terraform output" >> $GITHUB_STEP_SUMMARY
+          fi
+          
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Test Your Function" >> $GITHUB_STEP_SUMMARY
+          echo '```bash' >> $GITHUB_STEP_SUMMARY
+          echo 'curl -X POST "YOUR_FUNCTION_URL" \' >> $GITHUB_STEP_SUMMARY
+          echo '  -H "Content-Type: application/json" \' >> $GITHUB_STEP_SUMMARY
+          echo '  -d '"'"'{"region": "us-east"}'"'"'' >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+      
+      - name: Upload deployment artifacts
+        uses: actions/upload-artifact@v3
+        with:
+          name: deployment-artifacts
+          path: |
+            terraform/terraform.tfstate
+            data/sample-dataset/dataset_summary.json
+            response.json
+
+  manual-deploy:
+    name: Manual Deployment
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
+    environment: ${{ github.event.inputs.environment }}
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+      
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      
+      - name: Generate sample data
+        if: github.event.inputs.destroy != 'true'
+        run: |
+          pip install -r scripts/requirements.txt
+          python scripts/generate_sample_data.py --output-dir data/sample-dataset --transactions-per-partition 2000
+      
+      - name: Terraform Init
+        run: |
+          cd terraform
+          terraform init
+      
+      - name: Terraform Destroy
+        if: github.event.inputs.destroy == 'true'
+        run: |
+          cd terraform
+          terraform destroy -auto-approve
+        env:
+          TF_VAR_aws_profile: "default"
+          TF_VAR_environment: ${{ github.event.inputs.environment }}
+      
+      - name: Terraform Apply
+        if: github.event.inputs.destroy != 'true'
+        run: |
+          cd terraform
+          terraform plan -detailed-exitcode
+          terraform apply -auto-approve
+        env:
+          TF_VAR_aws_profile: "default"
+          TF_VAR_environment: ${{ github.event.inputs.environment }}
+
+  notify:
+    name: Notify Deployment Status
+    runs-on: ubuntu-latest
+    needs: [deploy]
+    if: always() && (needs.deploy.result == 'success' || needs.deploy.result == 'failure')
+    
+    steps:
+      - name: Notify Slack on Success
+        if: needs.deploy.result == 'success'
+        uses: 8398a7/action-slack@v3
+        with:
+          status: success
+          channel: '#deployments'
+          text: |
+            :white_check_mark: Data Lake Analytics Workshop deployed successfully!
+            
+            Environment: Production
+            Commit: ${{ github.sha }}
+            Author: ${{ github.actor }}
+            
+            Infrastructure is ready for workshop participants.
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+      
+      - name: Notify Slack on Failure
+        if: needs.deploy.result == 'failure'
+        uses: 8398a7/action-slack@v3
+        with:
+          status: failure
+          channel: '#deployments'
+          text: |
+            :x: Data Lake Analytics Workshop deployment failed!
+            
+            Environment: Production
+            Commit: ${{ github.sha }}
+            Author: ${{ github.actor }}
+            
+            Please check the GitHub Actions logs for details.
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

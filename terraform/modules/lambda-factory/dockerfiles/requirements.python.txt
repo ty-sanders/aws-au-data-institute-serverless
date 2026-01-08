@@ -1,0 +1,43 @@
+# Python requirements for Lambda analytics functions
+# Optimized for data lake analytics with Polars and AWS integration
+
+# Core data processing
+polars>=0.20.0
+pyarrow>=14.0.0
+pandas>=2.0.0  # For compatibility with existing code
+
+# AWS SDK and services
+boto3>=1.34.0
+botocore>=1.34.0
+
+# Data formats and serialization
+fastparquet>=0.8.0
+pyarrow-hotfix>=0.6
+
+# HTTP and API clients
+requests>=2.31.0
+urllib3>=2.0.0
+
+# JSON and data validation
+pydantic>=2.5.0
+orjson>=3.9.0  # Fast JSON processing
+
+# Logging and monitoring
+structlog>=23.2.0
+
+# Date/time handling
+python-dateutil>=2.8.0
+pytz>=2023.3
+
+# Numerical computing (lightweight)
+numpy>=1.24.0
+
+# Optional: Machine learning (lightweight)
+scikit-learn>=1.3.0
+
+# Performance monitoring
+psutil>=5.9.0  # System and process utilities for performance monitoring
+
+# Development and testing (not included in production)
+# pytest>=7.4.0
+# pytest-cov>=4.1.0

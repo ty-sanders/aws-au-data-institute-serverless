@@ -1,0 +1,87 @@
+# Python Lambda Container for Data Lake Analytics
+# Multi-stage build optimized for cold start performance and caching
+
+# Stage 1: Build dependencies
+FROM public.ecr.aws/lambda/python:3.11 as builder
+
+# Build arguments
+ARG SCRIPT_NAME
+ARG SOURCE_PATH
+
+# Set build environment variables
+ENV PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PIP_NO_CACHE_DIR=1
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1
+ENV PIP_COMPILE_DISABLE_PIP_VERSION_CHECK=1
+
+# Install build dependencies in a single layer
+RUN yum update -y && \
+    yum install -y \
+        gcc \
+        gcc-c++ \
+        make \
+        cmake \
+        git \
+        wget \
+        curl \
+        unzip && \
+    yum clean all && \
+    rm -rf /var/cache/yum /tmp/* /var/tmp/*
+
+# Copy requirements first for optimal Docker layer caching
+COPY terraform/modules/lambda-factory/dockerfiles/requirements.simple.txt /tmp/requirements.txt
+
+# Install Python dependencies with optimizations
+RUN pip install --upgrade pip setuptools wheel && \
+    pip install --no-cache-dir -r /tmp/requirements.txt && \
+    # Verify critical packages are installed
+    python -c "import polars, pandas, psutil, boto3; print('All packages installed successfully')" && \
+    # Pre-compile Python bytecode for faster imports (but keep .py files for debugging)
+    python -m compileall /var/lang/lib/python3.11/site-packages/ && \
+    # Clean up only unnecessary files, keep .py files for proper imports
+    find /var/lang/lib/python3.11/site-packages/ -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
+
+# Stage 2: Runtime image
+FROM public.ecr.aws/lambda/python:3.11
+
+# Copy optimized dependencies from builder
+COPY --from=builder /var/lang/lib/python3.11/site-packages/ /var/lang/lib/python3.11/site-packages/
+
+# Set runtime environment variables for performance
+ENV PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONOPTIMIZE=2
+ENV PYTHONHASHSEED=0
+ENV AWS_LAMBDA_EXEC_WRAPPER=/opt/bootstrap-performance
+
+# Build arguments for dynamic content
+ARG SCRIPT_NAME
+ARG SOURCE_PATH
+
+# Copy the analytics script with optimized naming
+COPY ${SOURCE_PATH} ${LAMBDA_TASK_ROOT}/analytics_script.py
+
+# Copy the Lambda handler wrapper
+COPY terraform/modules/lambda-factory/dockerfiles/handler.python.py ${LAMBDA_TASK_ROOT}/handler.py
+
+# Copy utility modules
+COPY terraform/modules/lambda-factory/dockerfiles/utils/ ${LAMBDA_TASK_ROOT}/utils/
+
+# Create performance bootstrap wrapper
+RUN echo '#!/bin/bash' > /opt/bootstrap-performance && \
+    echo 'export PYTHONPATH="${LAMBDA_TASK_ROOT}:${PYTHONPATH}"' >> /opt/bootstrap-performance && \
+    echo 'export AWS_LAMBDA_LOG_LEVEL="${AWS_LAMBDA_LOG_LEVEL:-INFO}"' >> /opt/bootstrap-performance && \
+    echo 'exec "$@"' >> /opt/bootstrap-performance && \
+    chmod +x /opt/bootstrap-performance
+
+# Pre-import heavy modules to reduce cold start time (with error handling)
+RUN python -c "try: import boto3, json, sys, pandas, polars; print('Pre-import completed'); except Exception as e: print(f'Pre-import warning: {e}')" || true
+
+# Optimize file permissions and cleanup
+RUN find ${LAMBDA_TASK_ROOT} -type f -name "*.py" -exec chmod 644 {} \; && \
+    find ${LAMBDA_TASK_ROOT} -type d -exec chmod 755 {} \; && \
+    rm -rf /tmp/* /var/tmp/*
+
+# Set the handler
+CMD ["handler.main"]

@@ -1,0 +1,27 @@
+# Simplified Python requirements for Lambda analytics functions
+# Using only pre-built packages to avoid compilation issues
+
+# AWS SDK and services
+boto3>=1.34.0
+botocore>=1.34.0
+
+# Core data processing - using only packages with pre-built wheels
+polars>=0.20.0
+pandas>=2.0.0,<2.2.0     # Use compatible version
+
+# JSON and data validation
+pydantic>=2.5.0
+
+# HTTP and API clients
+requests>=2.31.0
+urllib3>=2.0.0
+
+# Date/time handling
+python-dateutil>=2.8.0
+pytz>=2023.3
+
+# Logging and monitoring
+structlog>=23.2.0
+
+# System monitoring
+psutil>=5.9.0

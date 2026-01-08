@@ -1,0 +1,39 @@
+#!/bin/bash
+set -euo pipefail
+
+# Lambda Runtime API
+export AWS_LAMBDA_RUNTIME_API="${AWS_LAMBDA_RUNTIME_API:-localhost:9001}"
+
+# Function handler
+export _HANDLER="${_HANDLER:-lambda_handler}"
+
+# Initialize
+echo "Starting R Lambda runtime..."
+
+while true; do
+  # Get next invocation
+  HEADERS="$(mktemp)"
+  EVENT_DATA=$(curl -sS -LD "$HEADERS" -X GET "http://${AWS_LAMBDA_RUNTIME_API}/2018-06-01/runtime/invocation/next")
+  REQUEST_ID=$(grep -Fi Lambda-Runtime-Aws-Request-Id "$HEADERS" | tr -d '[:space:]' | cut -d: -f2)
+  
+  # Execute R handler (stderr goes to CloudWatch logs, stdout is the response)
+  set +e  # Temporarily disable exit on error
+  RESPONSE=$(echo "$EVENT_DATA" | R --slave --no-restore -e "
+    suppressPackageStartupMessages(source('/var/task/lambda_handler.R'))
+    event_json <- paste(readLines(file('stdin')), collapse='\n')
+    result <- lambda_handler(event_json)
+    cat(result)
+  ")
+  R_EXIT_CODE=$?
+  set -e  # Re-enable exit on error
+  
+  # Send response
+  if [ $R_EXIT_CODE -eq 0 ]; then
+    curl -sS -X POST "http://${AWS_LAMBDA_RUNTIME_API}/2018-06-01/runtime/invocation/$REQUEST_ID/response" -d "$RESPONSE"
+  else
+    ERROR_RESPONSE='{"errorType":"Runtime.ExitError","errorMessage":"R execution failed"}'
+    curl -sS -X POST "http://${AWS_LAMBDA_RUNTIME_API}/2018-06-01/runtime/invocation/$REQUEST_ID/error" -d "$ERROR_RESPONSE"
+  fi
+  
+  rm -f "$HEADERS"
+done

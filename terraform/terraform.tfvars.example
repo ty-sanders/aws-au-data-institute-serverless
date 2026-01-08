@@ -1,0 +1,49 @@
+# Terraform Variables for Data Lake Analytics Workshop
+# Copy this file to terraform.tfvars and update values
+
+# AWS Configuration
+aws_region  = "us-east-1"
+aws_profile = "your-aws-profile"  # Update with your AWS CLI profile name
+
+# Project Configuration
+project_name = "dlw"
+environment  = "workshop"
+
+# Analytics Configuration
+analytics_path     = "../analytics"
+upload_sample_data = true
+sample_data_path   = "../data/sample-dataset"
+
+# Lambda Configuration
+lambda_memory_size = 1024
+lambda_timeout     = 300
+
+# Feature Flags
+enable_bedrock_integration = false
+enable_slack_integration   = false
+enable_monitoring          = true
+enable_function_urls       = true
+create_test_functions      = false
+
+# Monitoring
+log_retention_days         = 14
+create_monitoring_dashboard = true
+
+# Notification
+create_notification_topic = false
+notification_email        = ""
+
+# Slack
+slack_webhook_url = ""
+slack_channel     = "#workshop-test"
+
+# Advanced features
+enable_vpc                = false
+enable_xray_tracing      = false
+enable_cost_alerts       = false
+enable_encryption        = true
+enable_access_logging    = true
+
+# Workshop-specific
+workshop_duration_hours = 8
+max_participants       = 50

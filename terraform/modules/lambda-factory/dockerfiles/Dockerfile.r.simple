@@ -1,0 +1,50 @@
+# Simplified R Lambda Container for Data Lake Analytics
+# Using pre-built R from Amazon Linux repositories
+
+FROM public.ecr.aws/lambda/provided:al2-x86_64
+
+# Build arguments
+ARG SCRIPT_NAME
+ARG SOURCE_PATH
+
+# Set environment variables
+ENV R_HOME=/usr/lib64/R
+ENV PATH=${R_HOME}/bin:${PATH}
+ENV LD_LIBRARY_PATH=${R_HOME}/lib:${LD_LIBRARY_PATH}
+
+# Install R and basic dependencies from Amazon Linux repositories
+RUN yum update -y && \
+    yum install -y \
+        R \
+        R-devel \
+        curl \
+        openssl \
+        which && \
+    yum clean all && \
+    rm -rf /var/cache/yum /tmp/* /var/tmp/*
+
+# Configure R with basic settings
+RUN mkdir -p /usr/lib64/R/etc && \
+    echo 'options(repos = c(CRAN = "https://cran.rstudio.com/"))' > /usr/lib64/R/etc/Rprofile.site && \
+    echo 'options(Ncpus = 2)' >> /usr/lib64/R/etc/Rprofile.site
+
+# Install basic R packages
+RUN R --slave -e "install.packages(c('jsonlite', 'httr'), repos='https://cran.rstudio.com/')"
+
+# Copy the analytics script
+COPY ${SOURCE_PATH} ${LAMBDA_TASK_ROOT}/analytics_script.R
+
+# Copy the Lambda handler wrapper
+COPY terraform/modules/lambda-factory/dockerfiles/handler.r.R ${LAMBDA_TASK_ROOT}/handler.R
+
+# Copy utility modules
+COPY terraform/modules/lambda-factory/dockerfiles/utils/ ${LAMBDA_TASK_ROOT}/utils/
+
+# Copy the Lambda runtime bootstrap
+COPY terraform/modules/lambda-factory/dockerfiles/bootstrap.r ${LAMBDA_TASK_ROOT}/bootstrap
+
+# Make bootstrap executable
+RUN chmod +x ${LAMBDA_TASK_ROOT}/bootstrap
+
+# Set the handler
+CMD ["handler"]
